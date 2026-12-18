@@ -682,6 +682,37 @@ def get_upload_date_from_info_json(info_json_path):
 AUDIO_FORMATS = ("mp3", "flac")
 AUDIO_EXTENSIONS = (".mp3", ".flac", ".m4a", ".opus", ".ogg", ".wav")
 
+COVER_ART_PACKAGES = ("mutagen", "PIL", "numpy")
+COVER_ART_INSTALL_HINT = "pip install mutagen pillow numpy"
+_cover_art_warned = False
+
+
+def missing_cover_art_packages():
+    """Python packages needed to crop cover art that cannot be imported."""
+    return [name for name in COVER_ART_PACKAGES if importlib.util.find_spec(name) is None]
+
+
+def crop_cover_art(path, log=None):
+    """Trim solid YouTube bars from the cover art embedded in a downloaded audio file."""
+    global _cover_art_warned
+
+    def emit(msg):
+        if log:
+            log(msg)
+        else:
+            print(msg)
+
+    try:
+        import thumbnails
+    except ImportError as e:
+        if not _cover_art_warned:
+            _cover_art_warned = True
+            emit(f"Cover art cropping is disabled ({e}). Install with: {COVER_ART_INSTALL_HINT}")
+        return
+
+    status = thumbnails.crop_cover_art(path)
+    emit(f"Cover art: {os.path.basename(path)}: {status}")
+
 
 def download_music(url:str, output_dir:str, cookies_browser:str, js_runtime:str, log=None, audio_format:str="mp3"):
     audio_format = (audio_format or "mp3").strip().lower()
@@ -737,20 +768,34 @@ def download_music(url:str, output_dir:str, cookies_browser:str, js_runtime:str,
     new_audio = [f for f in new_files if f.lower().endswith(AUDIO_EXTENSIONS)]
     new_info_files = [f for f in new_files if f.lower().endswith(".info.json")]
 
-    # Set the file times to the upload date, like video downloads do. The info
-    # json is only used to read the date and is deleted afterwards so it does
-    # not clutter the results.
-    for info_file in new_info_files:
-        info_path = os.path.join(output_dir, info_file)
-        stem = info_file[:-len(".info.json")]
-
-        audio_path = None
+    def find_audio(stem):
         for ext in AUDIO_EXTENSIONS:
             candidate = os.path.join(output_dir, stem + ext)
             if os.path.exists(candidate):
-                audio_path = candidate
-                break
+                return candidate
+        return None
 
+    # Audio files yt-dlp wrote or re-tagged this run. An existing file is not
+    # in new_files, but yt-dlp can still re-embed its thumbnail, so info json
+    # matches count as well.
+    audio_paths = [os.path.join(output_dir, f) for f in new_audio]
+    info_matches = []
+    for info_file in new_info_files:
+        info_path = os.path.join(output_dir, info_file)
+        audio_path = find_audio(info_file[:-len(".info.json")])
+        info_matches.append((info_path, audio_path))
+        if audio_path and audio_path not in audio_paths:
+            audio_paths.append(audio_path)
+
+    # Crop the solid side bars YouTube adds to square song thumbnails. Must run
+    # before the timestamps are set, because rewriting the tags updates mtime.
+    for audio_path in audio_paths:
+        crop_cover_art(audio_path, log=log)
+
+    # Set the file times to the upload date, like video downloads do. The info
+    # json is only used to read the date and is deleted afterwards so it does
+    # not clutter the results.
+    for info_path, audio_path in info_matches:
         dt = get_upload_date_from_info_json(info_path)
         if audio_path and dt:
             ts = dt.timestamp()
@@ -954,6 +999,11 @@ def check_dependencies(interactive=True):
         missing.append("yt-dlp")
     if shutil.which("ffmpeg") is None:
         missing.append("ffmpeg")
+
+    missing_art = missing_cover_art_packages()
+    if missing_art:
+        print(f"\nWarning: cover art cropping is disabled - missing Python packages: {', '.join(missing_art)}")
+        print(f"  Install with: {COVER_ART_INSTALL_HINT}")
 
     if not missing:
         return True

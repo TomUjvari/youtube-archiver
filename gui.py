@@ -353,6 +353,10 @@ class App:
             self.log("Warning: ffmpeg was not found - extracting audio and embedding thumbnails will fail.")
             for line in archiver.ffmpeg_install_hint_lines():
                 self.log(line)
+        missing_art = archiver.missing_cover_art_packages()
+        if missing_art:
+            self.log(f"Warning: cover art cropping is disabled - missing Python packages: {', '.join(missing_art)}")
+            self.log(f"Install with: {archiver.COVER_ART_INSTALL_HINT}")
 
     def on_close(self):
         if self.busy:

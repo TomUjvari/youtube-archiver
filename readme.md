@@ -1,5 +1,6 @@
 # Youtube Archiver  
-This project allows you to archive an entire Youtube channel's content with their upload date embedded in the saved videos. Also works for playlists and single videos. It can also download music with embedded metadata and thumbnail.
+This project allows you to archive an entire Youtube channel's content with their upload date embedded in the saved videos. Also works for playlists and single videos.\
+It can also download music with embedded metadata and thumbnail; the solid color side bars YouTube adds to square song thumbnails are cropped off automatically.
 
 ## GUI  
 Run the app without the console:  
@@ -15,6 +16,7 @@ The window has a **URL** field plus **Download video** / **Download audio** butt
 ## Requirements  
 - Get your own [Youtube API key](https://console.cloud.google.com/apis/api/youtube.googleapis.com) (needed for channel/playlist listings and video upload dates).  
 - [Python](https://www.python.org/) 3.10+ with tkinter and the `requests` library installed.  
+- `mutagen`, `pillow` and `numpy` for cropping the cover art of audio downloads: `pip install mutagen pillow numpy`. If they are missing the app logs a warning and skips the crop.
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp/releases) - looked up in this order:  
   1. a binary in the project folder (`yt-dlp.exe` on Windows, `yt-dlp_macos` on macOS, `yt-dlp_linux` on Linux; the plain `yt-dlp` zipapp also works on macOS/Linux)  
   2. `yt-dlp` on your `PATH` (pip, pipx, brew, winget, apt, ...)  
@@ -30,6 +32,9 @@ The window has a **URL** field plus **Download video** / **Download audio** butt
 
 ### Updating yt-dlp  
 The **Update yt-dlp** button runs the built-in updater (`yt-dlp -U`) for standalone binaries, and `python -m pip install -U yt-dlp` for pip installs. If neither works (e.g. a distro package), the manual command to run is shown in the log.
+
+### Cover art cropping  
+After an audio download, the embedded thumbnail is cropped of the solid color bars YouTube adds when it pads square song artwork to 16:9. To run the same cleanup over an existing folder (default: the project folder), use `python thumbnails.py [folder]`; files that are already square are left alone.
 
 > [!NOTE]
 > You might get flagged as a bot. It is highly recommended to install the `yt-dlp-ejs` python library and a [supported javascript runtime](https://github.com/yt-dlp/yt-dlp/wiki/EJS) in order to avoid detection. The program will ask you for the browser to get cookies from (firefox/chrome) as well as your Javascript runtime (deno/node/bun/quickjs).
