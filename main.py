@@ -27,8 +27,12 @@ def change_settings():
     js_runtime = input("JS runtime (deno/node/bun/quickjs): ")
     _formatInput = input("Save as MP4 instead of MKV? (Y/n): ")
     format = "mkv" if _formatInput.strip().lower() == "n" else "mp4"
+    audio_format = input("Audio format (mp3/flac) [mp3]: ").strip().lower() or "mp3"
+    if audio_format not in ("mp3", "flac"):
+        print(f"Unknown audio format '{audio_format}', using mp3.")
+        audio_format = "mp3"
 
-    result = {"API_KEY": api_key, "BROWSER": browser, "JS_RUNTIME": js_runtime, "FORMAT": format}
+    result = {"API_KEY": api_key, "BROWSER": browser, "JS_RUNTIME": js_runtime, "FORMAT": format, "AUDIO_FORMAT": audio_format}
 
     with open("settings.json", "w") as fp:
         json.dump(result, fp, indent=4)
@@ -40,6 +44,7 @@ def get_settings():
     try:
         with open("settings.json", "r") as json_file:
             data = json.load(json_file)
+            data.setdefault("AUDIO_FORMAT", "mp3")
             return data
     except (json.JSONDecodeError, FileNotFoundError):
         print("Settings not found. Let's set them.")
@@ -257,17 +262,20 @@ def set_windows_file_times(path, dt):
         pass # Fail silently on timestamp errors to keep process running
 
 
-def save_list_of_videos_from_list(links:list, format:str, output_dir:str, cookies_browser:str, js_runtime:str):
+def save_list_of_videos_from_list(links:list, format:str, output_dir:str, cookies_browser:str, js_runtime:str, log=None):
+    succeeded = 0
     for i, (date, url) in enumerate(links):
         print(f"[{i+1}/{len(links)}] Processing {url}...")
         try:
             dt = datetime.fromisoformat(date.replace("Z", "+00:00"))
-            save_video(url, dt, format, output_dir, cookies_browser, js_runtime)
+            if save_video(url, dt, format, output_dir, cookies_browser, js_runtime, log=log):
+                succeeded += 1
         except Exception as e:
             print(f"Failed to process {url}: {e}")
+    return succeeded, len(links)
 
 
-def save_list_of_videos_from_txt_file(handle:str, format:str, cookies_browser:str, js_runtime:str):
+def save_list_of_videos_from_txt_file(handle:str, format:str, cookies_browser:str, js_runtime:str, log=None):
     # Reconstruct the expected file path
     base_dir = os.path.join("saved", handle)
     video_list_path = os.path.join(base_dir, "video_list.txt")
@@ -275,12 +283,13 @@ def save_list_of_videos_from_txt_file(handle:str, format:str, cookies_browser:st
     if not os.path.exists(video_list_path):
         print(f"Error: No such file: {video_list_path}")
         print("Run option [1] first to generate the video list.")
-        return
+        return 0, 0
 
     with open(video_list_path, "r", encoding="utf-8") as f:
         lines = [line.strip() for line in f if line.strip()]
 
     total = len(lines)
+    succeeded = 0
     for i, line in enumerate(lines):
         try:
             date_str, url = line.split(maxsplit=1)
@@ -291,9 +300,11 @@ def save_list_of_videos_from_txt_file(handle:str, format:str, cookies_browser:st
 
         print(f"[{i+1}/{total}] Processing {url}...")
         try:
-            save_video(url, dt, format, base_dir, cookies_browser, js_runtime)
+            if save_video(url, dt, format, base_dir, cookies_browser, js_runtime, log=log):
+                succeeded += 1
         except Exception as e:
             print(f"Failed to process {url}: {e}")
+    return succeeded, total
 
 
 def get_ytdlp_command():
@@ -304,7 +315,40 @@ def get_ytdlp_command():
         return "yt-dlp"
 
 
-def save_video(url:str, date:datetime, format:str, output_dir:str, cookies_browser:str, js_runtime:str):
+def run_ytdlp(cmd:list, log=None):
+    """Run a yt-dlp command and return its exit code.
+
+    If log is given (e.g. by the GUI), yt-dlp output is captured and passed
+    to it line by line instead of being printed to the console.
+    """
+    if log is None:
+        return subprocess.run(cmd, capture_output=False).returncode
+
+    kwargs = {}
+    if IS_WINDOWS:
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        **kwargs
+    )
+    stdout = proc.stdout
+    if stdout is not None:
+        for line in stdout:
+            line = line.strip()
+            if line:
+                log(line)
+        stdout.close()
+    return proc.wait()
+
+
+def save_video(url:str, date:datetime, format:str, output_dir:str, cookies_browser:str, js_runtime:str, log=None):
     # Snapshot files in the specific output directory
     if not os.path.exists(output_dir):
         os.makedirs(output_dir)
@@ -334,8 +378,8 @@ def save_video(url:str, date:datetime, format:str, output_dir:str, cookies_brows
     # Run yt-dlp
     retry_count = 0
     while retry_count < 3:
-        result = subprocess.run(cmd, capture_output=False) 
-        if result.returncode == 0:
+        returncode = run_ytdlp(cmd, log)
+        if returncode == 0:
             break
         print("Download failed, retrying in 5 seconds...")
         time.sleep(5)
@@ -343,7 +387,7 @@ def save_video(url:str, date:datetime, format:str, output_dir:str, cookies_brows
     
     if retry_count == 3:
         print(f"Error: yt-dlp failed to download {url} after 3 retries.")
-        return 
+        return False
 
     # Check for new files in the output directory
     after_files = set(os.listdir(output_dir))
@@ -367,7 +411,7 @@ def save_video(url:str, date:datetime, format:str, output_dir:str, cookies_brows
         # This usually means the file already existed and yt-dlp skipped it.
         # We return quietly so we don't try to set timestamps on a null path.
         print(f"No new file created (File likely already exists).")
-        return
+        return True
 
     # Set modification & access time (portable)
     ts = date.timestamp()
@@ -378,6 +422,8 @@ def save_video(url:str, date:datetime, format:str, output_dir:str, cookies_brows
             set_windows_file_times(video_path, date)
     except OSError as e:
         print(f"Could not set timestamps on {video_path}: {e}")
+
+    return True
 
 
 def get_upload_date_from_info_json(info_json_path):
@@ -399,7 +445,16 @@ def get_upload_date_from_info_json(info_json_path):
     return None
 
 
-def download_music(url:str, output_dir:str, cookies_browser:str, js_runtime:str):
+AUDIO_FORMATS = ("mp3", "flac")
+AUDIO_EXTENSIONS = (".mp3", ".flac", ".m4a", ".opus", ".ogg", ".wav")
+
+
+def download_music(url:str, output_dir:str, cookies_browser:str, js_runtime:str, log=None, audio_format:str="mp3"):
+    audio_format = (audio_format or "mp3").strip().lower()
+    if audio_format not in AUDIO_FORMATS:
+        print(f"Unknown audio format '{audio_format}', using mp3.")
+        audio_format = "mp3"
+
     if not os.path.exists(output_dir):
         os.makedirs(output_dir)
 
@@ -417,20 +472,22 @@ def download_music(url:str, output_dir:str, cookies_browser:str, js_runtime:str)
     cmd.extend([
         "-f", "bestaudio/best",
         "-x",
-        "--audio-format", "mp3",
+        "--audio-format", audio_format,
         "--audio-quality", "0",
         "--embed-metadata",
         "--embed-thumbnail",
         "--convert-thumbnails", "jpg",
         "--add-metadata",
+        # info json is written only to read the upload date and deleted afterwards
+        "--write-info-json",
         "-o", output_template,
         url
     ])
 
     retry_count = 0
     while retry_count < 3:
-        result = subprocess.run(cmd, capture_output=False)
-        if result.returncode == 0:
+        returncode = run_ytdlp(cmd, log)
+        if returncode == 0:
             break
         print("Download failed, retrying in 5 seconds...")
         time.sleep(5)
@@ -438,33 +495,49 @@ def download_music(url:str, output_dir:str, cookies_browser:str, js_runtime:str)
 
     if retry_count == 3:
         print(f"Error: yt-dlp failed to download {url} after 3 retries.")
-        return
+        return False
 
     after_files = set(os.listdir(output_dir))
     new_files = list(after_files - before_files)
 
-    audio_path = None
-    for f in new_files:
-        if f.lower().endswith(".mp3"):
-            audio_path = os.path.join(output_dir, f)
-            break
+    new_audio = [f for f in new_files if f.lower().endswith(AUDIO_EXTENSIONS)]
+    new_info_files = [f for f in new_files if f.lower().endswith(".info.json")]
 
-    if not audio_path:
+    # Set the file times to the upload date, like video downloads do. The info
+    # json is only used to read the date and is deleted afterwards so it does
+    # not clutter the results.
+    for info_file in new_info_files:
+        info_path = os.path.join(output_dir, info_file)
+        stem = info_file[:-len(".info.json")]
+
+        audio_path = None
+        for ext in AUDIO_EXTENSIONS:
+            candidate = os.path.join(output_dir, stem + ext)
+            if os.path.exists(candidate):
+                audio_path = candidate
+                break
+
+        dt = get_upload_date_from_info_json(info_path)
+        if audio_path and dt:
+            ts = dt.timestamp()
+            try:
+                os.utime(audio_path, (ts, ts))
+                if IS_WINDOWS:
+                    set_windows_file_times(audio_path, dt)
+            except OSError as e:
+                print(f"Could not set timestamps on {audio_path}: {e}")
+
+        try:
+            os.remove(info_path)
+        except OSError as e:
+            print(f"Could not remove {info_path}: {e}")
+
+    if not new_audio:
         # yt-dlp skips files that already exist, so nothing new was written.
         print("No new audio file created (File likely already exists).")
-        return
+        return True
 
-    # Set file times to the upload date, like video downloads do
-    info_files = [f for f in new_files if f.lower().endswith(".info.json")]
-    dt = get_upload_date_from_info_json(os.path.join(output_dir, info_files[0])) if info_files else None
-    if dt:
-        ts = dt.timestamp()
-        try:
-            os.utime(audio_path, (ts, ts))
-            if IS_WINDOWS:
-                set_windows_file_times(audio_path, dt)
-        except OSError as e:
-            print(f"Could not set timestamps on {audio_path}: {e}")
+    return True
 
 #endregion
 
@@ -525,6 +598,7 @@ def get_music_input():
         "OUTPUT_DIR": output_dir,
         "COOKIES": settings["BROWSER"],
         "JS_RUNTIME": settings["JS_RUNTIME"],
+        "AUDIO_FORMAT": settings.get("AUDIO_FORMAT", "mp3"),
     }
 
 
@@ -542,7 +616,7 @@ def get_playlist_input():
     }
 
 
-def download_channel(api_key:str, handle:str, format:str, cookies:str, js_runtime:str):
+def download_channel(api_key:str, handle:str, format:str, cookies:str, js_runtime:str, log=None):
     # 1. Define and Create Directory Path: ./saved/{handle}
     folder_path = os.path.join("saved", handle)
 
@@ -559,29 +633,32 @@ def download_channel(api_key:str, handle:str, format:str, cookies:str, js_runtim
     VIDEO_LINKS = get_list_of_video_links(api_key, CHANNEL_ID, list_output_path)
     
     # 4. Save Videos
-    save_list_of_videos_from_list(VIDEO_LINKS, format, folder_path, cookies, js_runtime)
+    counts = save_list_of_videos_from_list(VIDEO_LINKS, format, folder_path, cookies, js_runtime, log=log)
     
     print(f"\nAll tasks completed. Videos are in: {folder_path}")
+    return counts
 
 
-def download_channel_from_txt_file(handle:str, format:str, cookies:str, js_runtime:str):
+def download_channel_from_txt_file(handle:str, format:str, cookies:str, js_runtime:str, log=None):
     # 1. Define folder path just for the final print message logic
     folder_path = os.path.join("saved", handle)
 
     # 2. Save Videos (logic handles reading the file)
-    save_list_of_videos_from_txt_file(handle, format, cookies, js_runtime)
+    counts = save_list_of_videos_from_txt_file(handle, format, cookies, js_runtime, log=log)
     
     print(f"\nAll tasks completed. Videos are in: {folder_path}")
+    return counts
 
 
-def download_playlist_process(api_key: str, playlist_url: str, format: str, cookies: str, js_runtime: str):
+def download_playlist_process(api_key: str, playlist_url: str, format: str, cookies: str, js_runtime: str, log=None):
     # 1. Fetch videos and get the determined folder path
     video_links, folder_path = get_playlist_videos(api_key, playlist_url)
     
     # 2. Save Videos
-    save_list_of_videos_from_list(video_links, format, folder_path, cookies, js_runtime)
+    counts = save_list_of_videos_from_list(video_links, format, folder_path, cookies, js_runtime, log=log)
     
     print(f"\nAll tasks completed. Videos are in: {folder_path}")
+    return counts
 
 
 def download_single_video(api_key: str, url: str, format: str, cookies: str, js_runtime: str):
@@ -603,9 +680,9 @@ def download_single_video(api_key: str, url: str, format: str, cookies: str, js_
     save_video(url, dt, format, output_dir, cookies, js_runtime)
 
 
-def update_yt_dlp():
+def update_yt_dlp(log=None):
     cmd = [get_ytdlp_command(), "-U"]
-    subprocess.run(cmd, capture_output=False)
+    return run_ytdlp(cmd, log) == 0
 
 
 def check_dependencies():
@@ -682,7 +759,7 @@ if __name__ == "__main__":
                 download_playlist_process(_["API_KEY"], _["URL"], _["FORMAT"], _["COOKIES"], _["JS_RUNTIME"])
             case "5":
                 _ = get_music_input()
-                download_music(_["URL"], _["OUTPUT_DIR"], _["COOKIES"], _["JS_RUNTIME"])
+                download_music(_["URL"], _["OUTPUT_DIR"], _["COOKIES"], _["JS_RUNTIME"], audio_format=_["AUDIO_FORMAT"])
             case "6":
                 update_yt_dlp()
             case "7":

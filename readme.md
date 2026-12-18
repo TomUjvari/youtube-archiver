@@ -1,7 +1,12 @@
 # Youtube Archiver  
-This project allows you to archive an entire Youtube channel's content with their upload date embedded in the saved videos. Also works for playlists and single videos.  
+This project allows you to archive an entire Youtube channel's content with their upload date embedded in the saved videos. Also works for playlists and single videos.
 
-It can also download music: option `[5]` saves audio as MP3 (`artist - title.mp3`) with embedded metadata and thumbnail, into `saved/music` by default.  
+## GUI  
+Run `run (windows).bat` (or `python gui.py`) to open a small window instead of using the console menu:  
+- **URL** field and **Download video** / **Download audio** buttons. The link type (single video, playlist or channel) is detected from the URL; if it can't be detected you are asked to pick one.  
+- **Settings** opens a window with the API key, browser, JS runtime, video format and audio format fields, and an **Update yt-dlp** button.  
+- Video downloads go to `saved/single`, `saved/playlist_<ID>` or `saved/<handle>`; audio downloads go to `saved/music`.  
+- `main.py` still works as a console app if you prefer the menu.
 
 ## Requirements  
 - Get your own [Youtube API key](https://console.cloud.google.com/apis/api/youtube.googleapis.com).  
