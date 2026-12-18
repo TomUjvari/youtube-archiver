@@ -1,3 +1,15 @@
 saved/
 settings.json
+__pycache__/
+
+# local yt-dlp binaries (one per OS / architecture)
+yt-dlp
 yt-dlp.exe
+yt-dlp_x86.exe
+yt-dlp_arm64.exe
+yt-dlp_macos
+yt-dlp_linux
+yt-dlp_linux_aarch64
+yt-dlp_musllinux
+yt-dlp_musllinux_aarch64
+*.part

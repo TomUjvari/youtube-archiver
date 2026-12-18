@@ -1,18 +1,35 @@
 # Youtube Archiver  
-This project allows you to archive an entire Youtube channel's content with their upload date embedded in the saved videos. Also works for playlists and single videos.
+This project allows you to archive an entire Youtube channel's content with their upload date embedded in the saved videos. Also works for playlists and single videos. It can also download music with embedded metadata and thumbnail.
 
 ## GUI  
-Run `run (windows).bat` (or `python gui.py`) to open a small window instead of using the console menu:  
-- **URL** field and **Download video** / **Download audio** buttons. The link type (single video, playlist or channel) is detected from the URL; if it can't be detected you are asked to pick one.  
-- **Settings** opens a window with the API key, browser, JS runtime, video format and audio format fields, and an **Update yt-dlp** button.  
+Run the app without the console:  
+- Windows: `run.bat`  
+- Linux / macOS: `run.sh`
+- Or on any platform: `python gui.py` (macOS/Linux may need `python3`)
+
+The window has a **URL** field plus **Download video** / **Download audio** buttons. The link type (single video, playlist or channel) is detected from the URL; if it can't be detected you are asked to pick one. **Settings** opens a window with the API key (hidden input), browser, JS runtime, video format and audio format (mp3/flac) fields, plus **Download yt-dlp** and **Update yt-dlp** buttons.  
 - Video downloads go to `saved/single`, `saved/playlist_<ID>` or `saved/<handle>`; audio downloads go to `saved/music`.  
-- `main.py` still works as a console app if you prefer the menu.
+- `main.py` still works as a console app if you prefer the menu.  
+- All paths (settings, `saved/`, the yt-dlp binary) are resolved relative to the project folder, so it can be launched from any working directory.
 
 ## Requirements  
-- Get your own [Youtube API key](https://console.cloud.google.com/apis/api/youtube.googleapis.com).  
-- [yt-dlp](https://github.com/yt-dlp/yt-dlp/releases/tag/2026.02.04): on Windows, download the exe and put in the same folder as main.py. On Linux, simply install the package.  
-- [Python](https://www.python.org/) with the `requests` library installed.  
-- [FFMPEG](https://ffmpeg.org/) for encoding to MP4 if you want to.  
+- Get your own [Youtube API key](https://console.cloud.google.com/apis/api/youtube.googleapis.com) (needed for channel/playlist listings and video upload dates).  
+- [Python](https://www.python.org/) 3.10+ with tkinter and the `requests` library installed.  
+- [yt-dlp](https://github.com/yt-dlp/yt-dlp/releases) - looked up in this order:  
+  1. a binary in the project folder (`yt-dlp.exe` on Windows, `yt-dlp_macos` on macOS, `yt-dlp_linux` on Linux; the plain `yt-dlp` zipapp also works on macOS/Linux)  
+  2. `yt-dlp` on your `PATH` (pip, pipx, brew, winget, apt, ...)  
+  3. the Python module (`python -m yt_dlp`), for pip installs whose scripts folder isn't on `PATH`  
+
+  If none is found, the GUI Settings window (or the console startup prompt) can download the official binary for your OS/architecture into the project folder; if that fails, manual instructions are printed.  
+- [FFMPEG](https://ffmpeg.org/) for audio extraction and embedding thumbnails. It must be on your `PATH`.
+
+### Installing the dependencies  
+- Windows: `winget install yt-dlp.yt-dlp` and `winget install Gyan.FFmpeg` (or `choco` / `scoop`, or download `yt-dlp.exe` into the project folder).  
+- macOS: `brew install yt-dlp ffmpeg`.  
+- Linux: `sudo apt install ffmpeg` (or your distro's package manager) and either `sudo apt install yt-dlp` or the `yt-dlp_linux` binary in the project folder.  
+
+### Updating yt-dlp  
+The **Update yt-dlp** button runs the built-in updater (`yt-dlp -U`) for standalone binaries, and `python -m pip install -U yt-dlp` for pip installs. If neither works (e.g. a distro package), the manual command to run is shown in the log.
 
 > [!NOTE]
 > You might get flagged as a bot. It is highly recommended to install the `yt-dlp-ejs` python library and a [supported javascript runtime](https://github.com/yt-dlp/yt-dlp/wiki/EJS) in order to avoid detection. The program will ask you for the browser to get cookies from (firefox/chrome) as well as your Javascript runtime (deno/node/bun/quickjs).

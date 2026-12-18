@@ -1,14 +1,15 @@
 """Simple GUI for the YouTube archiver (tkinter).
 
 Layout: URL input, "Download video" / "Download audio" buttons, a Settings
-button (settings window also has the "Update yt-dlp" button), and a log area.
-The download type (single video / playlist / channel) is inferred from the
-URL; if that fails the user is asked to pick one.
+button (the settings window also has "Download yt-dlp" and "Update yt-dlp"
+buttons), and a log area. The download type (single video / playlist / channel)
+is inferred from the URL; if that fails the user is asked to pick one.
 """
 
 import json
 import os
 import queue
+import shutil
 import sys
 import threading
 import tkinter as tk
@@ -17,11 +18,10 @@ from tkinter import messagebox, ttk
 from urllib.parse import parse_qs, urlparse
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-os.chdir(BASE_DIR)
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-import main as archiver  # noqa: E402  (needs cwd/path set up above)
+import main as archiver  # noqa: E402  (main anchors its own paths to its folder)
 
 SETTINGS_PATH = os.path.join(BASE_DIR, "settings.json")
 
@@ -206,7 +206,8 @@ class SettingsWindow(tk.Toplevel):
         buttons = ttk.Frame(frame)
         buttons.grid(row=len(SETTINGS_FIELDS), column=0, columnspan=2, sticky="ew", pady=(14, 0))
         ttk.Button(buttons, text="Save", command=self.save).pack(side="left")
-        ttk.Button(buttons, text="Update yt-dlp", command=self.update_yt_dlp).pack(side="left", padx=8)
+        ttk.Button(buttons, text="Download yt-dlp", command=self.download_yt_dlp).pack(side="left", padx=(8, 0))
+        ttk.Button(buttons, text="Update yt-dlp", command=self.update_yt_dlp).pack(side="left", padx=(8, 0))
         ttk.Button(buttons, text="Close", command=self.destroy).pack(side="right")
 
         self.status = tk.StringVar(value="")
@@ -249,9 +250,23 @@ class SettingsWindow(tk.Toplevel):
         def task(log):
             if archiver.update_yt_dlp(log=log):
                 return "yt-dlp is up to date."
-            raise RuntimeError("yt-dlp update failed (see log).")
+            raise RuntimeError("yt-dlp update failed - see the log for manual update instructions.")
 
         self.app.run_task("Updating yt-dlp", task, on_done=self._update_done)
+
+    def download_yt_dlp(self):
+        if self.app.busy:
+            self.status.set("Another task is running - try again when it finishes.")
+            return
+        self.status.set("Downloading yt-dlp...")
+
+        def task(log):
+            if not archiver.download_ytdlp(log=log):
+                raise RuntimeError("yt-dlp download failed - see the log for manual install instructions.")
+            version = archiver.get_ytdlp_version()
+            return f"yt-dlp downloaded ({version})." if version else "yt-dlp downloaded."
+
+        self.app.run_task("Downloading yt-dlp", task, on_done=self._update_done)
 
     def _update_done(self, ok, message):
         if self.winfo_exists():
@@ -322,8 +337,22 @@ class App:
         if self.settings is None:
             self.append_log("No complete settings found - please fill in the settings window and press Save.")
             self.open_settings()
-        elif os.name == "nt" and not os.path.exists(os.path.join(BASE_DIR, "yt-dlp.exe")):
-            self.append_log("Warning: yt-dlp.exe was not found next to gui.py.")
+        threading.Thread(target=self._report_dependencies, daemon=True).start()
+
+    def _report_dependencies(self):
+        """Log where yt-dlp/ffmpeg were found, or install hints (runs in a thread)."""
+        info = archiver.get_ytdlp_info()
+        if info is None:
+            self.log("yt-dlp was not found.")
+            for line in archiver.ytdlp_install_hint_lines():
+                self.log(line)
+        else:
+            version = archiver.get_ytdlp_version() or "unknown version"
+            self.log(f"Using yt-dlp {version} ({info['source']}: {info['location']})")
+        if shutil.which("ffmpeg") is None:
+            self.log("Warning: ffmpeg was not found - extracting audio and embedding thumbnails will fail.")
+            for line in archiver.ffmpeg_install_hint_lines():
+                self.log(line)
 
     def on_close(self):
         if self.busy:
@@ -480,7 +509,7 @@ class App:
             except Exception as exc:
                 log(f"Warning: could not fetch the publish date from the API ({exc}). Using the current time.")
                 dt = datetime.now()
-            out_dir = os.path.join("saved", "single")
+            out_dir = os.path.join(archiver.SAVED_DIR, "single")
             if not archiver.save_video(url, dt, fmt, out_dir, cookies, js, log=log):
                 raise RuntimeError("yt-dlp failed to download the video (see log above).")
             return f"Video saved to {os.path.join(BASE_DIR, out_dir)}"
@@ -498,7 +527,7 @@ class App:
                 raise ValueError("No channel handle (@name) or channel ID (/channel/UC...) found in the URL.")
             channel_kind, value = info
             if channel_kind == "handle":
-                folder = os.path.join("saved", value)
+                folder = os.path.join(archiver.SAVED_DIR, value)
                 ok, total = archiver.download_channel(api_key, value, fmt, cookies, js, log=log)
             else:
                 videos, folder = archiver.get_playlist_videos(api_key, value)
@@ -511,7 +540,7 @@ class App:
         s = self.settings
         if s is None:
             raise RuntimeError("Settings are not configured.")
-        out_dir = os.path.join("saved", "music")
+        out_dir = os.path.join(archiver.SAVED_DIR, "music")
         if not archiver.download_music(
             url, out_dir, s["BROWSER"], s["JS_RUNTIME"], log=log, audio_format=s.get("AUDIO_FORMAT", "mp3")
         ):
@@ -531,7 +560,7 @@ class App:
 
 
 def main():
-    if os.name == "nt":
+    if sys.platform == "win32":
         try:
             import ctypes
             ctypes.windll.shcore.SetProcessDpiAwareness(1)

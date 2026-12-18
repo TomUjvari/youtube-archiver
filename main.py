@@ -1,16 +1,25 @@
+import importlib.util
 import json
-import requests
-import subprocess
-import time
 import os
-from datetime import datetime, timezone
-import sys
-from urllib.parse import urlparse, parse_qs
 import platform
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from urllib.parse import urlparse, parse_qs
+
+import requests
 
 # Platform detection
-IS_WINDOWS = os.name == 'nt' or platform.system() == 'Windows'
-IS_LINUX = platform.system() == 'Linux'
+IS_WINDOWS = sys.platform == "win32"
+IS_MACOS = sys.platform == "darwin"
+IS_LINUX = sys.platform.startswith("linux")
+
+# Everything the app reads/writes lives next to this file, regardless of cwd
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")
+SAVED_DIR = os.path.join(APP_DIR, "saved")
 
 # Import Windows-specific modules only on Windows
 if IS_WINDOWS:
@@ -18,6 +27,8 @@ if IS_WINDOWS:
     from ctypes import wintypes
 
 BASE_URL = "https://www.googleapis.com/youtube/v3"
+YTDLP_RELEASES_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download"
+YTDLP_RELEASES_PAGE = "https://github.com/yt-dlp/yt-dlp/releases"
 
 #region Settings
 
@@ -34,7 +45,7 @@ def change_settings():
 
     result = {"API_KEY": api_key, "BROWSER": browser, "JS_RUNTIME": js_runtime, "FORMAT": format, "AUDIO_FORMAT": audio_format}
 
-    with open("settings.json", "w") as fp:
+    with open(SETTINGS_FILE, "w", encoding="utf-8") as fp:
         json.dump(result, fp, indent=4)
         print("Settings successfully saved to settings.json!")
 
@@ -42,7 +53,7 @@ def change_settings():
 
 def get_settings():
     try:
-        with open("settings.json", "r") as json_file:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as json_file:
             data = json.load(json_file)
             data.setdefault("AUDIO_FORMAT", "mp3")
             return data
@@ -106,7 +117,7 @@ def get_list_of_video_links(api_key:str, channel_id:str, output_file:str = None)
     videos.sort(key=lambda x: x[0], reverse=False)
 
     if output_file:
-        with open(output_file, "w") as f:
+        with open(output_file, "w", encoding="utf-8") as f:
             for date, link in videos:
                 f.write(f"{date} {link}\n")
         print(f"Saved {len(videos)} videos to {output_file}")
@@ -159,7 +170,7 @@ def get_playlist_videos(api_key: str, playlist_url: str):
         playlist_id = query["list"][0]
 
     # --- Prepare output directory ---
-    base_dir = os.path.join("saved", f"playlist_{playlist_id}")
+    base_dir = os.path.join(SAVED_DIR, f"playlist_{playlist_id}")
     os.makedirs(base_dir, exist_ok=True)
 
     output_file = os.path.join(base_dir, "video_list.txt")
@@ -277,7 +288,7 @@ def save_list_of_videos_from_list(links:list, format:str, output_dir:str, cookie
 
 def save_list_of_videos_from_txt_file(handle:str, format:str, cookies_browser:str, js_runtime:str, log=None):
     # Reconstruct the expected file path
-    base_dir = os.path.join("saved", handle)
+    base_dir = os.path.join(SAVED_DIR, handle)
     video_list_path = os.path.join(base_dir, "video_list.txt")
 
     if not os.path.exists(video_list_path):
@@ -307,26 +318,244 @@ def save_list_of_videos_from_txt_file(handle:str, format:str, cookies_browser:st
     return succeeded, total
 
 
-def get_ytdlp_command():
-    """Get the appropriate yt-dlp command based on the platform."""
+#region yt-dlp resolution
+
+_ytdlp_cache = None
+
+
+def ytdlp_asset_name():
+    """Official yt-dlp release asset name for this OS/architecture."""
     if IS_WINDOWS:
-        return ".\\yt-dlp.exe"
+        machine = platform.machine().lower()
+        if machine in ("arm64", "aarch64"):
+            return "yt-dlp_arm64.exe"
+        if machine in ("x86", "i386", "i686"):
+            return "yt-dlp_x86.exe"
+        return "yt-dlp.exe"
+    if IS_MACOS:
+        return "yt-dlp_macos"
+
+    # Linux and other POSIX: standalone build; musl detection like yt-dlp's own updater
+    machine = platform.machine().lower()
+    libc_name = platform.libc_ver()[0]
+    prefix = "yt-dlp_linux" if libc_name == "glibc" else "yt-dlp_musllinux"
+    if machine in ("aarch64", "arm64"):
+        return prefix + "_aarch64"
+    if machine in ("x86_64", "amd64"):
+        return prefix
+    return "yt-dlp"  # platform-independent zipapp (needs Python on PATH)
+
+
+def _local_ytdlp_names():
+    """Candidate file names for a yt-dlp binary stored in APP_DIR."""
+    asset = ytdlp_asset_name()
+    if IS_WINDOWS:
+        names = [asset, "yt-dlp.exe", "yt-dlp_x86.exe", "yt-dlp_arm64.exe"]
+    elif IS_MACOS:
+        names = [asset, "yt-dlp", "yt-dlp_macos"]
     else:
-        return "yt-dlp"
+        names = [asset, "yt-dlp", "yt-dlp_linux", "yt-dlp_linux_aarch64",
+                 "yt-dlp_musllinux", "yt-dlp_musllinux_aarch64"]
+    unique = []
+    for name in names:
+        if name not in unique:
+            unique.append(name)
+    return unique
 
 
-def run_ytdlp(cmd:list, log=None):
-    """Run a yt-dlp command and return its exit code.
+def _is_pip_script(path):
+    """True if path is a small Python wrapper script importing yt_dlp."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4096)
+    except OSError:
+        return False
+    return head.startswith(b"#!") and b"yt_dlp" in head
 
-    If log is given (e.g. by the GUI), yt-dlp output is captured and passed
-    to it line by line instead of being printed to the console.
+
+def _is_pip_managed(path):
+    """Best-effort guess whether a yt-dlp executable was installed with pip."""
+    real = os.path.realpath(path)
+    if IS_WINDOWS:
+        scripts_dir = os.path.realpath(os.path.join(os.path.dirname(sys.executable), "Scripts"))
+        return os.path.dirname(real).lower() == scripts_dir.lower()
+    # POSIX: pip console scripts sit next to the interpreter in the same bin folder
+    if _is_pip_script(real):
+        return os.path.dirname(real) == os.path.realpath(os.path.dirname(sys.executable))
+    return False
+
+
+def clear_ytdlp_cache():
+    global _ytdlp_cache
+    _ytdlp_cache = None
+
+
+def get_ytdlp_info():
+    """Locate yt-dlp: binary in the app folder -> PATH -> python module.
+
+    Returns {"argv", "source", "location", "kind"} (kind is "binary" or "pip") or None.
+    """
+    global _ytdlp_cache
+    if _ytdlp_cache is not None:
+        return _ytdlp_cache
+
+    # 1. binary stored next to the app
+    for name in _local_ytdlp_names():
+        path = os.path.join(APP_DIR, name)
+        if os.path.isfile(path):
+            if not IS_WINDOWS and not os.access(path, os.X_OK):
+                try:
+                    os.chmod(path, os.stat(path).st_mode | 0o111)
+                except OSError:
+                    pass
+            _ytdlp_cache = {"argv": [path], "source": "app folder", "location": path, "kind": "binary"}
+            return _ytdlp_cache
+
+    # 2. yt-dlp on PATH
+    found = shutil.which("yt-dlp")
+    if found:
+        kind = "pip" if _is_pip_managed(found) else "binary"
+        _ytdlp_cache = {"argv": [found], "source": "PATH", "location": found, "kind": kind}
+        return _ytdlp_cache
+
+    # 3. python module (pip install whose scripts folder is not on PATH)
+    if importlib.util.find_spec("yt_dlp") is not None:
+        _ytdlp_cache = {"argv": [sys.executable, "-m", "yt_dlp"], "source": "python module",
+                        "location": sys.executable, "kind": "pip"}
+        return _ytdlp_cache
+
+    return None
+
+
+def ytdlp_argv():
+    """Command prefix for yt-dlp, or RuntimeError with an install hint if missing."""
+    info = get_ytdlp_info()
+    if info is None:
+        raise RuntimeError("yt-dlp was not found. " + ytdlp_install_hint_lines()[0])
+    return list(info["argv"])
+
+
+def _hidden_window_kwargs():
+    if IS_WINDOWS:
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {}
+
+
+def get_ytdlp_version():
+    info = get_ytdlp_info()
+    if info is None:
+        return None
+    try:
+        result = subprocess.run(
+            list(info["argv"]) + ["--version"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            **_hidden_window_kwargs()
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def ytdlp_install_hint_lines():
+    lines = [
+        f"Put the official yt-dlp binary in: {APP_DIR}",
+        "  (Windows: yt-dlp.exe, macOS: yt-dlp_macos, Linux: yt-dlp_linux)",
+        f"Downloads: {YTDLP_RELEASES_PAGE}",
+    ]
+    if IS_WINDOWS:
+        lines.append("Or: winget install yt-dlp.yt-dlp   (also: choco install yt-dlp / scoop install yt-dlp)")
+        lines.append('Or: py -m pip install -U "yt-dlp[default]"')
+    elif IS_MACOS:
+        lines.append("Or: brew install yt-dlp")
+        lines.append('Or: python3 -m pip install -U "yt-dlp[default]"')
+    else:
+        lines.append("Or use your package manager (e.g. sudo apt install yt-dlp)")
+        lines.append('Or: python3 -m pip install -U "yt-dlp[default]"')
+    lines.append("The GUI Settings window can also download yt-dlp for you.")
+    return lines
+
+
+def ffmpeg_install_hint_lines():
+    if IS_WINDOWS:
+        return [
+            "Or: winget install Gyan.FFmpeg   (also: choco install ffmpeg / scoop install ffmpeg)",
+            "Restart the app after installing so the new PATH is picked up.",
+        ]
+    if IS_MACOS:
+        return ["Or: brew install ffmpeg"]
+    return ["Or use your package manager (e.g. sudo apt install ffmpeg)"]
+
+
+def ytdlp_update_hint_lines():
+    lines = ["Update yt-dlp manually:"]
+    if IS_WINDOWS:
+        lines.append("  winget upgrade yt-dlp.yt-dlp   (also: scoop update yt-dlp / choco upgrade yt-dlp)")
+        lines.append(f"  Or download the latest yt-dlp.exe: {YTDLP_RELEASES_PAGE}")
+    elif IS_MACOS:
+        lines.append("  brew upgrade yt-dlp")
+        lines.append('  Or: python3 -m pip install -U "yt-dlp[default]"')
+    else:
+        lines.append('  python3 -m pip install -U "yt-dlp[default]"')
+        lines.append("  Or use your package manager (e.g. sudo apt install --only-upgrade yt-dlp)")
+    return lines
+
+
+def download_ytdlp(log=None):
+    """Download the official yt-dlp release binary for this platform into APP_DIR.
+
+    Returns True on success; on failure logs manual install instructions.
+    """
+    def emit(msg):
+        if log:
+            log(msg)
+        else:
+            print(msg)
+
+    asset = ytdlp_asset_name()
+    url = f"{YTDLP_RELEASES_URL}/{asset}"
+    dest = os.path.join(APP_DIR, asset)
+    part = dest + ".part"
+    emit(f"Downloading yt-dlp from {url} ...")
+    try:
+        import urllib.request
+        request = urllib.request.Request(url, headers={"User-Agent": "youtube-archiver"})
+        with urllib.request.urlopen(request, timeout=60) as response, open(part, "wb") as out:
+            shutil.copyfileobj(response, out)
+        os.replace(part, dest)
+    except Exception as e:
+        try:
+            if os.path.exists(part):
+                os.remove(part)
+        except OSError:
+            pass
+        emit(f"Could not download yt-dlp: {e}")
+        emit("Install yt-dlp manually:")
+        for line in ytdlp_install_hint_lines():
+            emit("  " + line)
+        return False
+
+    if not IS_WINDOWS:
+        try:
+            os.chmod(dest, 0o755)
+        except OSError:
+            pass
+    clear_ytdlp_cache()
+    emit(f"yt-dlp saved to {dest}")
+    return True
+
+
+def run_command(cmd:list, log=None):
+    """Run a command and return its exit code.
+
+    If log is given (e.g. by the GUI), output is captured and passed to it
+    line by line instead of being printed to the console.
     """
     if log is None:
         return subprocess.run(cmd, capture_output=False).returncode
-
-    kwargs = {}
-    if IS_WINDOWS:
-        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
 
     proc = subprocess.Popen(
         cmd,
@@ -336,7 +565,7 @@ def run_ytdlp(cmd:list, log=None):
         encoding="utf-8",
         errors="replace",
         bufsize=1,
-        **kwargs
+        **_hidden_window_kwargs()
     )
     stdout = proc.stdout
     if stdout is not None:
@@ -346,6 +575,11 @@ def run_ytdlp(cmd:list, log=None):
                 log(line)
         stdout.close()
     return proc.wait()
+
+
+run_ytdlp = run_command
+
+#endregion
 
 
 def save_video(url:str, date:datetime, format:str, output_dir:str, cookies_browser:str, js_runtime:str, log=None):
@@ -358,7 +592,7 @@ def save_video(url:str, date:datetime, format:str, output_dir:str, cookies_brows
     # Construct the output path template for yt-dlp
     output_template = os.path.join(output_dir, "%(title)s.%(ext)s")
     
-    cmd = [get_ytdlp_command()]
+    cmd = ytdlp_argv()
     if cookies_browser:
         cmd.extend(["--cookies-from-browser", cookies_browser])
     if js_runtime:
@@ -463,7 +697,7 @@ def download_music(url:str, output_dir:str, cookies_browser:str, js_runtime:str,
     # yt-dlp fills the first available field in %(artist,creator,uploader)s
     output_template = os.path.join(output_dir, "%(artist,creator,uploader)s - %(title)s.%(ext)s")
 
-    cmd = [get_ytdlp_command()]
+    cmd = ytdlp_argv()
     if cookies_browser:
         cmd.extend(["--cookies-from-browser", cookies_browser])
     if js_runtime:
@@ -591,7 +825,7 @@ def get_music_input():
     url = input("Enter music URL (video or playlist): \n>").strip()
     output_dir = input("Enter output directory (default: ./saved/music):\n>").strip()
     if not output_dir:
-        output_dir = os.path.join("saved", "music")
+        output_dir = os.path.join(SAVED_DIR, "music")
 
     return {
         "URL": url,
@@ -618,7 +852,7 @@ def get_playlist_input():
 
 def download_channel(api_key:str, handle:str, format:str, cookies:str, js_runtime:str, log=None):
     # 1. Define and Create Directory Path: ./saved/{handle}
-    folder_path = os.path.join("saved", handle)
+    folder_path = os.path.join(SAVED_DIR, handle)
 
     if not os.path.exists(folder_path):
         os.makedirs(folder_path)
@@ -641,7 +875,7 @@ def download_channel(api_key:str, handle:str, format:str, cookies:str, js_runtim
 
 def download_channel_from_txt_file(handle:str, format:str, cookies:str, js_runtime:str, log=None):
     # 1. Define folder path just for the final print message logic
-    folder_path = os.path.join("saved", handle)
+    folder_path = os.path.join(SAVED_DIR, handle)
 
     # 2. Save Videos (logic handles reading the file)
     counts = save_list_of_videos_from_txt_file(handle, format, cookies, js_runtime, log=log)
@@ -665,7 +899,7 @@ def download_single_video(api_key: str, url: str, format: str, cookies: str, js_
     output_dir = input("Enter output directory (default: ./saved/single):\n>").strip()
 
     if not output_dir:
-        output_dir = os.path.join("saved", "single")
+        output_dir = os.path.join(SAVED_DIR, "single")
 
     if not os.path.exists(output_dir):
         os.makedirs(output_dir)
@@ -681,56 +915,79 @@ def download_single_video(api_key: str, url: str, format: str, cookies: str, js_
 
 
 def update_yt_dlp(log=None):
-    cmd = [get_ytdlp_command(), "-U"]
-    return run_ytdlp(cmd, log) == 0
-
-
-def check_dependencies():
-    """Check for required dependencies on the current platform."""
-    missing = []
-    
-    # Check for yt-dlp
-    ytdlp_cmd = get_ytdlp_command()
-    try:
-        result = subprocess.run([ytdlp_cmd, "--version"], 
-                              capture_output=True, 
-                              text=True,
-                              timeout=5)
-        if result.returncode != 0:
-            missing.append("yt-dlp")
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        missing.append("yt-dlp")
-    
-    # Check for ffmpeg (required for embedding operations)
-    if IS_LINUX:
-        try:
-            result = subprocess.run(["ffmpeg", "-version"], 
-                                  capture_output=True, 
-                                  text=True,
-                                  timeout=5)
-            if result.returncode != 0:
-                missing.append("ffmpeg")
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            missing.append("ffmpeg")
-    
-    if missing:
-        print("\n⚠️  WARNING: Missing dependencies!")
-        print(f"Missing: {', '.join(missing)}\n")
-        
-        if IS_LINUX:
-            print("On Linux, install them with:")
-            if "yt-dlp" in missing:
-                print("  sudo apt install yt-dlp  # or: pip install yt-dlp")
-            if "ffmpeg" in missing:
-                print("  sudo apt install ffmpeg")
+    """Update yt-dlp: built-in self-update for standalone binaries, pip for pip installs."""
+    def emit(msg):
+        if log:
+            log(msg)
         else:
-            print("Please ensure yt-dlp.exe is in the same directory as this script.")
-            print("Download from: https://github.com/yt-dlp/yt-dlp/releases")
-        
+            print(msg)
+
+    info = get_ytdlp_info()
+    if info is None:
+        emit("yt-dlp was not found, so it cannot be updated.")
+        for line in ytdlp_install_hint_lines():
+            emit("  " + line)
+        return False
+
+    if info["kind"] == "pip":
+        emit("Updating yt-dlp with pip ...")
+        cmd = [sys.executable, "-m", "pip", "install", "-U", "--disable-pip-version-check", "yt-dlp"]
+    else:
+        emit("Updating yt-dlp with its built-in updater ...")
+        cmd = list(info["argv"]) + ["-U"]
+
+    if run_command(cmd, log) != 0:
+        emit("yt-dlp update failed.")
+        for line in ytdlp_update_hint_lines():
+            emit("  " + line)
+        return False
+
+    version = get_ytdlp_version()
+    emit(f"yt-dlp is now version {version}" if version else "yt-dlp was updated.")
+    return True
+
+
+def check_dependencies(interactive=True):
+    """Check for yt-dlp and ffmpeg, offer to download yt-dlp, print install hints."""
+    missing = []
+    if get_ytdlp_info() is None:
+        missing.append("yt-dlp")
+    if shutil.which("ffmpeg") is None:
+        missing.append("ffmpeg")
+
+    if not missing:
+        return True
+
+    print("\n⚠️  WARNING: Missing dependencies!")
+    print(f"Missing: {', '.join(missing)}\n")
+
+    if "yt-dlp" in missing and interactive:
+        answer = input("Download yt-dlp automatically now? (y/N): ").strip().lower()
         print()
-        response = input("Continue anyway? (y/N): ").strip().lower()
-        if response != 'y':
-            sys.exit(1)
+        if answer == "y":
+            if download_ytdlp():
+                missing.remove("yt-dlp")
+                if not missing:
+                    return True
+                print()
+
+    if "yt-dlp" in missing:
+        print("yt-dlp:")
+        for line in ytdlp_install_hint_lines():
+            print("  " + line)
+    if "ffmpeg" in missing:
+        print("ffmpeg:")
+        for line in ffmpeg_install_hint_lines():
+            print("  " + line)
+    print()
+
+    if not interactive:
+        return False
+
+    response = input("Continue anyway? (y/N): ").strip().lower()
+    if response != 'y':
+        sys.exit(1)
+    return False
 
 #endregion
 
@@ -739,6 +996,9 @@ def check_dependencies():
 if __name__ == "__main__":
     print(f"Running on: {platform.system()}")
     check_dependencies()
+    _info = get_ytdlp_info()
+    if _info:
+        print(f"Using yt-dlp {get_ytdlp_version() or 'unknown version'} ({_info['source']}: {_info['location']})")
     
     while True:
         cmd = get_main_input()
