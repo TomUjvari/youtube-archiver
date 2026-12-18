@@ -3,7 +3,7 @@ import requests
 import subprocess
 import time
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 import sys
 from urllib.parse import urlparse, parse_qs
 import platform
@@ -379,6 +379,93 @@ def save_video(url:str, date:datetime, format:str, output_dir:str, cookies_brows
     except OSError as e:
         print(f"Could not set timestamps on {video_path}: {e}")
 
+
+def get_upload_date_from_info_json(info_json_path):
+    """Read upload_date (or timestamp) from a yt-dlp .info.json file. Returns aware UTC datetime or None."""
+    try:
+        with open(info_json_path, "r", encoding="utf-8") as f:
+            info = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+    try:
+        if info.get("timestamp"):
+            return datetime.fromtimestamp(info["timestamp"], tz=timezone.utc)
+        if info.get("upload_date"):
+            dt = datetime.strptime(info["upload_date"], "%Y%m%d")
+            return dt.replace(tzinfo=timezone.utc)
+    except (ValueError, OSError, OverflowError):
+        return None
+    return None
+
+
+def download_music(url:str, output_dir:str, cookies_browser:str, js_runtime:str):
+    if not os.path.exists(output_dir):
+        os.makedirs(output_dir)
+
+    before_files = set(os.listdir(output_dir))
+
+    # yt-dlp fills the first available field in %(artist,creator,uploader)s
+    output_template = os.path.join(output_dir, "%(artist,creator,uploader)s - %(title)s.%(ext)s")
+
+    cmd = [get_ytdlp_command()]
+    if cookies_browser:
+        cmd.extend(["--cookies-from-browser", cookies_browser])
+    if js_runtime:
+        cmd.extend(["--js-runtimes", js_runtime])
+
+    cmd.extend([
+        "-f", "bestaudio/best",
+        "-x",
+        "--audio-format", "mp3",
+        "--audio-quality", "0",
+        "--embed-metadata",
+        "--embed-thumbnail",
+        "--convert-thumbnails", "jpg",
+        "--add-metadata",
+        "-o", output_template,
+        url
+    ])
+
+    retry_count = 0
+    while retry_count < 3:
+        result = subprocess.run(cmd, capture_output=False)
+        if result.returncode == 0:
+            break
+        print("Download failed, retrying in 5 seconds...")
+        time.sleep(5)
+        retry_count += 1
+
+    if retry_count == 3:
+        print(f"Error: yt-dlp failed to download {url} after 3 retries.")
+        return
+
+    after_files = set(os.listdir(output_dir))
+    new_files = list(after_files - before_files)
+
+    audio_path = None
+    for f in new_files:
+        if f.lower().endswith(".mp3"):
+            audio_path = os.path.join(output_dir, f)
+            break
+
+    if not audio_path:
+        # yt-dlp skips files that already exist, so nothing new was written.
+        print("No new audio file created (File likely already exists).")
+        return
+
+    # Set file times to the upload date, like video downloads do
+    info_files = [f for f in new_files if f.lower().endswith(".info.json")]
+    dt = get_upload_date_from_info_json(os.path.join(output_dir, info_files[0])) if info_files else None
+    if dt:
+        ts = dt.timestamp()
+        try:
+            os.utime(audio_path, (ts, ts))
+            if IS_WINDOWS:
+                set_windows_file_times(audio_path, dt)
+        except OSError as e:
+            print(f"Could not set timestamps on {audio_path}: {e}")
+
 #endregion
 
 #region Main Commands
@@ -390,12 +477,13 @@ def get_main_input():
         "\n[2] Resume channel download (from saved list)"
         "\n[3] Download a single video"
         "\n[4] Download a Playlist"
-        "\n[5] Update yt-dlp"
-        "\n[6] Change settings"
-        "\n[7] Quit"
+        "\n[5] Download music (MP3)"
+        "\n[6] Update yt-dlp"
+        "\n[7] Change settings"
+        "\n[8] Quit"
         "\n>"
     )
-    if cmd not in ["1", "2", "3", "4", "5", "6", "7"]:
+    if cmd not in ["1", "2", "3", "4", "5", "6", "7", "8"]:
         print("Invalid input. Try again.")
         return get_main_input()
     return cmd
@@ -423,6 +511,22 @@ def get_download_input(single_mode:bool = False):
         result["HANDLE"] = HANDLE 
     
     return result
+
+def get_music_input():
+    settings = get_settings()
+
+    url = input("Enter music URL (video or playlist): \n>").strip()
+    output_dir = input("Enter output directory (default: ./saved/music):\n>").strip()
+    if not output_dir:
+        output_dir = os.path.join("saved", "music")
+
+    return {
+        "URL": url,
+        "OUTPUT_DIR": output_dir,
+        "COOKIES": settings["BROWSER"],
+        "JS_RUNTIME": settings["JS_RUNTIME"],
+    }
+
 
 def get_playlist_input():
     settings = get_settings()
@@ -577,10 +681,13 @@ if __name__ == "__main__":
                 _ = get_playlist_input()
                 download_playlist_process(_["API_KEY"], _["URL"], _["FORMAT"], _["COOKIES"], _["JS_RUNTIME"])
             case "5":
-                update_yt_dlp()
+                _ = get_music_input()
+                download_music(_["URL"], _["OUTPUT_DIR"], _["COOKIES"], _["JS_RUNTIME"])
             case "6":
-                change_settings()
+                update_yt_dlp()
             case "7":
+                change_settings()
+            case "8":
                 print("Exiting...")
                 break
 
