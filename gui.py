@@ -14,7 +14,7 @@ import sys
 import threading
 import tkinter as tk
 from datetime import datetime
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 from urllib.parse import parse_qs, urlparse
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -297,7 +297,7 @@ class App:
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(0, weight=1)
         outer.columnconfigure(1, weight=1)
-        outer.rowconfigure(5, weight=1)
+        outer.rowconfigure(6, weight=1)
 
         ttk.Label(outer, text="URL").grid(row=0, column=0, columnspan=2, sticky="w")
         self.url_var = tk.StringVar()
@@ -311,21 +311,26 @@ class App:
         self.audio_btn = ttk.Button(button_row, text="Download audio", command=self.on_download_audio)
         self.audio_btn.pack(side="left", padx=(8, 0))
 
+        resume_row = ttk.Frame(outer)
+        resume_row.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.resume_btn = ttk.Button(resume_row, text="Resume failed batch download", command=self.on_resume_failed_batch)
+        self.resume_btn.pack(side="left")
+
         self.settings_btn = ttk.Button(outer, text="Settings", command=self.open_settings)
-        self.settings_btn.grid(row=3, column=0, columnspan=2, sticky="e", pady=(10, 6))
+        self.settings_btn.grid(row=4, column=0, columnspan=2, sticky="e", pady=(10, 6))
 
         self.status_var = tk.StringVar(value="Ready")
-        ttk.Label(outer, textvariable=self.status_var).grid(row=4, column=0, columnspan=2, sticky="w", pady=(0, 4))
+        ttk.Label(outer, textvariable=self.status_var).grid(row=5, column=0, columnspan=2, sticky="w", pady=(0, 4))
 
         log_frame = ttk.Frame(outer)
-        log_frame.grid(row=5, column=0, columnspan=2, sticky="nsew")
+        log_frame.grid(row=6, column=0, columnspan=2, sticky="nsew")
         self.log_text = tk.Text(log_frame, height=12, state="disabled", wrap="word", font=("Consolas", 9))
         scrollbar = ttk.Scrollbar(log_frame, orient="vertical", command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=scrollbar.set)
         self.log_text.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
 
-        self.buttons = [self.video_btn, self.audio_btn, self.settings_btn]
+        self.buttons = [self.video_btn, self.audio_btn, self.resume_btn, self.settings_btn]
 
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.after(80, self.poll_queue)
@@ -396,6 +401,12 @@ class App:
                 kind = item[0]
                 if kind == "log":
                     self.append_log(item[1])
+                elif kind == "retry_prompt":
+                    _, count, total, event, answer = item
+                    try:
+                        answer["value"] = self._ask_retry_dialog(count, total)
+                    finally:
+                        event.set()
                 elif kind == "done":
                     _, ok, message, on_done = item
                     self.busy = False
@@ -411,6 +422,23 @@ class App:
         except queue.Empty:
             pass
         self.root.after(80, self.poll_queue)
+
+    def _ask_retry_dialog(self, count, total):
+        return messagebox.askyesno(
+            "Retry failed downloads?",
+            f"{count} of {total} downloads failed.\n\n"
+            f"Retry the remaining {count} download(s)?\n\n"
+            "If you choose No, the links still to download have already been saved in the backups folder.",
+            parent=self.root,
+        )
+
+    def prompt_retry(self, count, total):
+        """Ask on the main thread whether to retry failed downloads (called from a worker)."""
+        event = threading.Event()
+        answer = {"value": False}
+        self.q.put(("retry_prompt", count, total, event, answer))
+        event.wait()
+        return answer["value"]
 
     # --- task running ---
 
@@ -484,6 +512,42 @@ class App:
             return
         self.run_task("Downloading audio", lambda log: self.task_download_audio(url, log))
 
+    def on_resume_failed_batch(self):
+        if self.busy or not self.require_settings():
+            return
+        if not archiver.get_backup_files():
+            messagebox.showinfo(
+                "Resume failed batch download",
+                f"No backup files found in:\n{archiver.BACKUPS_DIR}\n\n"
+                "A backup is created when a batch download has links that fail.",
+                parent=self.root,
+            )
+            return
+
+        path = filedialog.askopenfilename(
+            title="Resume failed batch download",
+            initialdir=archiver.BACKUPS_DIR,
+            filetypes=[("Text files", "*.txt")],
+            parent=self.root,
+        )
+        if not path:
+            return
+
+        backups_dir = os.path.normcase(os.path.abspath(archiver.BACKUPS_DIR))
+        if os.path.normcase(os.path.dirname(os.path.abspath(path))) != backups_dir:
+            messagebox.showwarning(
+                "Resume failed batch download",
+                f"Please select a backup file from:\n{archiver.BACKUPS_DIR}",
+                parent=self.root,
+            )
+            return
+
+        self.append_log(f"Selected backup: {path}")
+        self.run_task(
+            "Resuming failed batch download",
+            lambda log: self.task_resume_failed_batch(path, log),
+        )
+
     def open_settings(self):
         if self.settings_window is not None and self.settings_window.winfo_exists():
             self.settings_window.lift()
@@ -522,8 +586,10 @@ class App:
             if "list=" not in url:
                 raise ValueError("A playlist URL must contain a 'list=' parameter.")
             videos, folder = archiver.get_playlist_videos(api_key, url)
-            ok, total = archiver.save_list_of_videos_from_list(videos, fmt, folder, cookies, js, log=log)
-            return self._count_message(ok, total, "videos", folder)
+            result = archiver.download_batch(
+                videos, fmt, folder, cookies, js, log=log, ask_retry=self.prompt_retry, api_key=api_key
+            )
+            return self._result_message(result, "videos", folder)
 
         if kind == "channel":
             info = extract_channel(url)
@@ -532,13 +598,34 @@ class App:
             channel_kind, value = info
             if channel_kind == "handle":
                 folder = os.path.join(archiver.SAVED_DIR, value)
-                ok, total = archiver.download_channel(api_key, value, fmt, cookies, js, log=log)
+                result = archiver.download_channel(
+                    api_key, value, fmt, cookies, js, log=log, ask_retry=self.prompt_retry
+                )
             else:
                 videos, folder = archiver.get_playlist_videos(api_key, value)
-                ok, total = archiver.save_list_of_videos_from_list(videos, fmt, folder, cookies, js, log=log)
-            return self._count_message(ok, total, "videos", folder)
+                result = archiver.download_batch(
+                    videos, fmt, folder, cookies, js, log=log, ask_retry=self.prompt_retry, api_key=api_key
+                )
+            return self._result_message(result, "videos", folder)
 
         raise ValueError(f"Unknown download type: {kind}")
+
+    def task_resume_failed_batch(self, backup_path, log):
+        s = self.settings
+        if s is None:
+            raise RuntimeError("Settings are not configured.")
+        result = archiver.resume_failed_batch_download(
+            backup_path,
+            s["API_KEY"],
+            s["FORMAT"],
+            s["BROWSER"],
+            s["JS_RUNTIME"],
+            log=log,
+            ask_retry=self.prompt_retry,
+        )
+        name = os.path.splitext(os.path.basename(backup_path))[0]
+        folder = os.path.join(archiver.SAVED_DIR, name)
+        return self._result_message(result, "videos", folder)
 
     def task_download_audio(self, url, log):
         s = self.settings
@@ -552,13 +639,21 @@ class App:
         return f"Audio saved to {os.path.join(BASE_DIR, out_dir)}"
 
     @staticmethod
-    def _count_message(ok, total, noun, folder):
-        path = os.path.join(BASE_DIR, folder)
-        if total == 0:
+    def _result_message(result, noun, folder):
+        path = os.path.abspath(folder)
+        if result.total == 0:
             return f"Nothing to download - the list is empty. Folder: {path}"
-        if ok == total:
-            return f"Downloaded {ok}/{total} {noun}. Files are in {path}"
-        return f"Downloaded {ok}/{total} {noun} - some failed (see log). Files are in {path}"
+        if not result.pending:
+            return f"Downloaded {result.succeeded}/{result.total} {noun}. Files are in {path}"
+        message = (
+            f"Downloaded {result.succeeded}/{result.total} {noun} - "
+            f"{len(result.pending)} still not downloaded."
+        )
+        if result.backup_path:
+            message += f" Remaining links saved to {result.backup_path}."
+        else:
+            message += " See log."
+        return f"{message} Files are in {path}"
 
 #endregion
 

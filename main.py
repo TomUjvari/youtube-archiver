@@ -20,6 +20,7 @@ IS_LINUX = sys.platform.startswith("linux")
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")
 SAVED_DIR = os.path.join(APP_DIR, "saved")
+BACKUPS_DIR = os.path.join(APP_DIR, "backups")
 
 # Import Windows-specific modules only on Windows
 if IS_WINDOWS:
@@ -273,20 +274,156 @@ def set_windows_file_times(path, dt):
         pass # Fail silently on timestamp errors to keep process running
 
 
+class BatchResult:
+    """Outcome of a batch download.
+
+    succeeded: links downloaded (including ones that already existed)
+    total: links in the batch
+    pending: (date, url) pairs that still need to be downloaded
+    backup_path: file written with the pending links, if any
+    """
+
+    def __init__(self, succeeded:int = 0, total:int = 0, pending=None, backup_path=None):
+        self.succeeded = succeeded
+        self.total = total
+        self.pending = list(pending or [])
+        self.backup_path = backup_path
+
+
+def _as_datetime(value):
+    """Accept an ISO date string (like from video_list.txt) or a datetime."""
+    if isinstance(value, datetime):
+        return value
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+
+def backup_path_for_folder(folder_path:str):
+    """Backup file for a download folder: /backups/<folder name>.txt."""
+    name = os.path.basename(os.path.normpath(folder_path))
+    return os.path.join(BACKUPS_DIR, f"{name}.txt")
+
+
+def write_backup_links(folder_path:str, links:list):
+    """Write the links still to download to /backups/<folder name>.txt, one per line."""
+    os.makedirs(BACKUPS_DIR, exist_ok=True)
+    path = backup_path_for_folder(folder_path)
+    with open(path, "w", encoding="utf-8") as f:
+        for _, url in links:
+            f.write(f"{url}\n")
+    return path
+
+
+def get_backup_files():
+    """Return the .txt files in /backups, newest first."""
+    if not os.path.isdir(BACKUPS_DIR):
+        return []
+    files = []
+    for name in os.listdir(BACKUPS_DIR):
+        path = os.path.join(BACKUPS_DIR, name)
+        if name.lower().endswith(".txt") and os.path.isfile(path):
+            files.append(path)
+    files.sort(key=os.path.getmtime, reverse=True)
+    return files
+
+
+def read_backup_links(backup_path:str):
+    """Read a backup txt file, returning its URLs. Non-http lines are skipped."""
+    urls = []
+    with open(backup_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            if not line.lower().startswith(("http://", "https://")):
+                print(f"Skipping invalid link in backup: {line}")
+                continue
+            urls.append(line)
+    return urls
+
+
+def _console_ask_retry(count:int, total:int):
+    print(f"\n{count} of {total} downloads failed.")
+    try:
+        answer = input(f"Retry the remaining {count} download(s)? (y/N): ")
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
+def download_batch(links:list, format:str, output_dir:str, cookies_browser:str, js_runtime:str, log=None, ask_retry=None, api_key=None):
+    """Download a batch of links, prompting to retry failures.
+
+    links: list of (date, url), date is an ISO string or a datetime.
+    ask_retry: optional callback(count, total) -> bool; defaults to a console prompt.
+    As soon as a pass leaves links undownloaded, they are written to
+    /backups/<folder name>.txt (one link per line). A retry reads that file,
+    and each failed retry pass rewrites it with what is still left.
+    Returns a BatchResult.
+    """
+    total = len(links)
+    succeeded = 0
+    pending = list(links)
+    backup_path = None
+    prompt = ask_retry or _console_ask_retry
+
+    while pending:
+        result = save_list_of_videos_from_list(pending, format, output_dir, cookies_browser, js_runtime, log=log)
+        succeeded += result.succeeded
+        pending = result.pending
+        if not pending:
+            break
+
+        known_dates = {url: date for date, url in pending}
+        backup_path = write_backup_links(output_dir, pending)
+        print(f"Saved {len(pending)} link(s) still to download to {backup_path}")
+
+        if prompt(len(pending), total):
+            print(f"Retrying {len(pending)} failed download(s)...")
+            # Retry from the backup file, so a retry and a later resume use the same list
+            pending = links_from_backup(backup_path, output_dir, known_dates=known_dates, api_key=api_key)
+            continue
+        break
+
+    return BatchResult(succeeded, total, pending, backup_path)
+
+
 def save_list_of_videos_from_list(links:list, format:str, output_dir:str, cookies_browser:str, js_runtime:str, log=None):
     succeeded = 0
+    pending = []
+    total = len(links)
     for i, (date, url) in enumerate(links):
-        print(f"[{i+1}/{len(links)}] Processing {url}...")
+        print(f"[{i+1}/{total}] Processing {url}...")
         try:
-            dt = datetime.fromisoformat(date.replace("Z", "+00:00"))
+            dt = _as_datetime(date)
             if save_video(url, dt, format, output_dir, cookies_browser, js_runtime, log=log):
                 succeeded += 1
+            else:
+                pending.append((date, url))
         except Exception as e:
             print(f"Failed to process {url}: {e}")
-    return succeeded, len(links)
+            pending.append((date, url))
+    return BatchResult(succeeded, total, pending)
 
 
-def save_list_of_videos_from_txt_file(handle:str, format:str, cookies_browser:str, js_runtime:str, log=None):
+def read_video_list_file(path:str):
+    """Read '<date> <url>' lines, returning (date, url) pairs and skipping invalid lines."""
+    links = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                date_str, url = line.split(maxsplit=1)
+                _as_datetime(date_str)
+            except ValueError:
+                print(f"Skipping invalid line: {line}")
+                continue
+            links.append((date_str, url.strip()))
+    return links
+
+
+def save_list_of_videos_from_txt_file(handle:str, format:str, cookies_browser:str, js_runtime:str, log=None, ask_retry=None, api_key=None):
     # Reconstruct the expected file path
     base_dir = os.path.join(SAVED_DIR, handle)
     video_list_path = os.path.join(base_dir, "video_list.txt")
@@ -294,28 +431,75 @@ def save_list_of_videos_from_txt_file(handle:str, format:str, cookies_browser:st
     if not os.path.exists(video_list_path):
         print(f"Error: No such file: {video_list_path}")
         print("Run option [1] first to generate the video list.")
-        return 0, 0
+        return BatchResult()
 
-    with open(video_list_path, "r", encoding="utf-8") as f:
-        lines = [line.strip() for line in f if line.strip()]
+    links = read_video_list_file(video_list_path)
+    return download_batch(links, format, base_dir, cookies_browser, js_runtime, log=log, ask_retry=ask_retry, api_key=api_key)
 
-    total = len(lines)
-    succeeded = 0
-    for i, line in enumerate(lines):
-        try:
-            date_str, url = line.split(maxsplit=1)
-            dt = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
-        except ValueError:
-            print(f"Skipping invalid line: {line}")
-            continue
 
-        print(f"[{i+1}/{total}] Processing {url}...")
-        try:
-            if save_video(url, dt, format, base_dir, cookies_browser, js_runtime, log=log):
-                succeeded += 1
-        except Exception as e:
-            print(f"Failed to process {url}: {e}")
-    return succeeded, total
+def get_video_list_dates(folder_path:str):
+    """Map video URL -> date string from saved/<folder>/video_list.txt."""
+    dates = {}
+    path = os.path.join(folder_path, "video_list.txt")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                parts = line.split(maxsplit=1)
+                if len(parts) != 2:
+                    continue
+                try:
+                    _as_datetime(parts[0])
+                except ValueError:
+                    continue
+                dates[parts[1].strip()] = parts[0]
+    except OSError:
+        pass
+    return dates
+
+
+def links_from_backup(backup_path:str, folder_path:str, known_dates=None, api_key=None):
+    """Build (date, url) download links from a backup txt file.
+
+    Dates come from known_dates (url -> date), then the folder's video_list.txt,
+    then the API when api_key is given, and finally the current time.
+    """
+    urls = read_backup_links(backup_path)
+    if not urls:
+        return []
+
+    dates = get_video_list_dates(folder_path)
+    if known_dates:
+        dates.update(known_dates)
+
+    links = []
+    for url in urls:
+        date = dates.get(url)
+        if date is None and api_key:
+            try:
+                date = get_video_publish_date(api_key, url)
+            except Exception as e:
+                print(f"Warning: could not fetch the upload date for {url} ({e}). Using the current time.")
+        if date is None:
+            date = datetime.now()
+        links.append((date, url))
+    return links
+
+
+def resume_failed_batch_download(backup_path:str, api_key:str, format:str, cookies_browser:str, js_runtime:str, log=None, ask_retry=None):
+    """Download the links in a /backups txt file into saved/<backup file name>/."""
+    name = os.path.splitext(os.path.basename(backup_path))[0]
+    folder_path = os.path.join(SAVED_DIR, name)
+    links = links_from_backup(backup_path, folder_path, api_key=api_key)
+
+    if not links:
+        print(f"No links to download in {backup_path}")
+        return BatchResult()
+
+    print(f"Resuming {len(links)} link(s) from {os.path.basename(backup_path)} into {folder_path}")
+    return download_batch(links, format, folder_path, cookies_browser, js_runtime, log=log, ask_retry=ask_retry, api_key=api_key)
 
 
 #region yt-dlp resolution
@@ -895,7 +1079,7 @@ def get_playlist_input():
     }
 
 
-def download_channel(api_key:str, handle:str, format:str, cookies:str, js_runtime:str, log=None):
+def download_channel(api_key:str, handle:str, format:str, cookies:str, js_runtime:str, log=None, ask_retry=None):
     # 1. Define and Create Directory Path: ./saved/{handle}
     folder_path = os.path.join(SAVED_DIR, handle)
 
@@ -912,32 +1096,32 @@ def download_channel(api_key:str, handle:str, format:str, cookies:str, js_runtim
     VIDEO_LINKS = get_list_of_video_links(api_key, CHANNEL_ID, list_output_path)
     
     # 4. Save Videos
-    counts = save_list_of_videos_from_list(VIDEO_LINKS, format, folder_path, cookies, js_runtime, log=log)
+    result = download_batch(VIDEO_LINKS, format, folder_path, cookies, js_runtime, log=log, ask_retry=ask_retry, api_key=api_key)
     
     print(f"\nAll tasks completed. Videos are in: {folder_path}")
-    return counts
+    return result
 
 
-def download_channel_from_txt_file(handle:str, format:str, cookies:str, js_runtime:str, log=None):
+def download_channel_from_txt_file(handle:str, format:str, cookies:str, js_runtime:str, log=None, ask_retry=None, api_key=None):
     # 1. Define folder path just for the final print message logic
     folder_path = os.path.join(SAVED_DIR, handle)
 
     # 2. Save Videos (logic handles reading the file)
-    counts = save_list_of_videos_from_txt_file(handle, format, cookies, js_runtime, log=log)
+    result = save_list_of_videos_from_txt_file(handle, format, cookies, js_runtime, log=log, ask_retry=ask_retry, api_key=api_key)
     
     print(f"\nAll tasks completed. Videos are in: {folder_path}")
-    return counts
+    return result
 
 
-def download_playlist_process(api_key: str, playlist_url: str, format: str, cookies: str, js_runtime: str, log=None):
+def download_playlist_process(api_key: str, playlist_url: str, format: str, cookies: str, js_runtime: str, log=None, ask_retry=None):
     # 1. Fetch videos and get the determined folder path
     video_links, folder_path = get_playlist_videos(api_key, playlist_url)
     
     # 2. Save Videos
-    counts = save_list_of_videos_from_list(video_links, format, folder_path, cookies, js_runtime, log=log)
+    result = download_batch(video_links, format, folder_path, cookies, js_runtime, log=log, ask_retry=ask_retry, api_key=api_key)
     
     print(f"\nAll tasks completed. Videos are in: {folder_path}")
-    return counts
+    return result
 
 
 def download_single_video(api_key: str, url: str, format: str, cookies: str, js_runtime: str):
@@ -1060,7 +1244,7 @@ if __name__ == "__main__":
             case "2":
                 print("INFO: Resuming from saved/handle/video_list.txt")
                 _ = get_download_input()
-                download_channel_from_txt_file(_["HANDLE"], _["FORMAT"], _["COOKIES"], _["JS_RUNTIME"])
+                download_channel_from_txt_file(_["HANDLE"], _["FORMAT"], _["COOKIES"], _["JS_RUNTIME"], api_key=_["API_KEY"])
             case "3":
                 _ = get_download_input(single_mode=True)
                 download_single_video(_["API_KEY"], _["VIDEO_URL"], _["FORMAT"], _["COOKIES"], _["JS_RUNTIME"])

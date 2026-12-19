@@ -10,8 +10,9 @@ Run the app without the console:
 
 The window has a **URL** field plus **Download video** / **Download audio** buttons. The link type (single video, playlist or channel) is detected from the URL; if it can't be detected you are asked to pick one. **Settings** opens a window with the API key (hidden input), browser, JS runtime, video format and audio format (mp3/flac) fields, plus **Download yt-dlp** and **Update yt-dlp** buttons.  
 - Video downloads go to `saved/single`, `saved/playlist_<ID>` or `saved/<handle>`; audio downloads go to `saved/music`.  
+- If a batch download (playlist or channel) has links that failed, the links left to download are saved immediately to `backups/<folder name>.txt`. You can choose to resume a failed batch download from this list at any moment.
 - `main.py` still works as a console app if you prefer the menu.  
-- All paths (settings, `saved/`, the yt-dlp binary) are resolved relative to the project folder, so it can be launched from any working directory.
+- All paths (settings, `saved/`, `backups/`, the yt-dlp binary) are resolved relative to the project folder, so it can be launched from any working directory.
 
 ## Requirements  
 - Get your own [Youtube API key](https://console.cloud.google.com/apis/api/youtube.googleapis.com) (needed for channel/playlist listings and video upload dates).  
