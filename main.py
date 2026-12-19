@@ -785,6 +785,7 @@ def save_video(url:str, date:datetime, format:str, output_dir:str, cookies_brows
     cmd.extend([
         "--embed-subs",
         "--embed-thumbnail",
+        "--convert-thumbnails", "jpg",
         "--embed-metadata",
         "--embed-chapters",
         "--embed-info-json",

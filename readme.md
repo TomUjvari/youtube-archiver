@@ -14,6 +14,15 @@ The window has a **URL** field plus **Download video** / **Download audio** butt
 - `main.py` still works as a console app if you prefer the menu.  
 - All paths (settings, `saved/`, `backups/`, the yt-dlp binary) are resolved relative to the project folder, so it can be launched from any working directory.
 
+## Converting videos for compatibility  
+Many editing suites cannot import AV1/VP9 video or Opus audio, and YouTube serves 4K video only as AV1/VP9 with Opus audio, so archived videos often fail with "The file has an unsupported compression type". The archiver therefore keeps the best-quality streams, and `compatibility_encode.py` makes a widely compatible copy on demand:  
+- Windows: drag video files or folders onto `compatibility_encode.bat` (or run `python compatibility_encode.py <files/folders>`).  
+- Linux / macOS: run `./compatibility_encode.sh <files/folders>` (file managers there do not pass dropped files to scripts, so use the shell).  
+- It writes `<name>_compat.mp4` next to the source and leaves the original untouched.  
+- Already compatible files (H.264/HEVC + AAC) are skipped; H.264/HEVC with other audio are remuxed (video stream copied, audio to AAC); AV1/VP9 are transcoded with a GPU encoder when available (NVENC, QSV, AMF or VideoToolbox, in platform-appropriate order) and libx264/libx265 otherwise. Output is HEVC above 1080p and H.264 below.  
+- Options: `--codec h264|hevc|auto`, `--height 1080` (downscale, e.g. 4K -> 1080p), `--no-hw` (software encode), `--force` (rebuild existing copies).  
+- Needs `ffmpeg` and `ffprobe` on `PATH` (already required by the archiver).  
+
 ## Requirements  
 - Get your own [Youtube API key](https://console.cloud.google.com/apis/api/youtube.googleapis.com) (needed for channel/playlist listings and video upload dates).  
 - [Python](https://www.python.org/) 3.10+ with tkinter and the `requests` library installed.  
